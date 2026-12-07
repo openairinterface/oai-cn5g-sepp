@@ -320,10 +320,10 @@ void sepp_profile::display() const {
   }
   Logger::sepp_app().debug("\tSEPP Info");
   Logger::sepp_app().debug("\t\t SeppPrefix: %s",
-                           sepp_info.m_SeppPrefix.c_str());
+                           sepp_info.sepp_prefix.c_str());
 
   Logger::sepp_app().debug("\t\t SeppPorts:");
-  for (const auto &tmp : sepp_info.m_SeppPorts) {
+  for (const auto &tmp : sepp_info.sepp_ports) {
     Logger::sepp_app().debug("\t\t\t Interface: %s - Port: %d", tmp.first,
                              tmp.second);
   }
@@ -381,20 +381,20 @@ void sepp_profile::to_json(nlohmann::json &data) const {
   data["custom_info"] = custom_info;
 
   // sepp info
-  data["seppInfo"]["seppPrefix"] = sepp_info.m_SeppPrefix;
+  data["seppInfo"]["seppPrefix"] = sepp_info.sepp_prefix;
   data["seppInfo"]["seppPorts"] = nlohmann::json::object();
-  for (const auto &[Interface, Port] : sepp_info.m_SeppPorts) {
+  for (const auto &[Interface, Port] : sepp_info.sepp_ports) {
     data["seppInfo"]["seppPorts"][Interface] = Port;
   }
   data["seppInfo"]["remotePlmnList"] = nlohmann::json::array();
 
-  for (const auto &plmn : sepp_info.m_RemotePlmnList) {
+  for (const auto &plmn : sepp_info.remote_plmn_list) {
     data["seppInfo"]["remotePlmnList"].push_back(
         {{"mcc", plmn.mcc}, {"mnc", plmn.mnc}});
   }
   data["seppInfo"]["n32Purposes"] = nlohmann::json::array();
 
-  for (const auto &purpose : sepp_info.m_n32Purposes) {
+  for (const auto &purpose : sepp_info.n32_purposes) {
     data["seppInfo"]["n32Purposes"].push_back(purpose);
   }
   Logger::sepp_app().debug("sepp profile to json:\n %s", data.dump().c_str());
@@ -458,7 +458,7 @@ void sepp_profile::from_json(const nlohmann::json &data) {
   if (data.find("seppInfo") != data.end()) {
     nlohmann::json info = data["seppInfo"];
     if (info.find("seppPrefix") != info.end()) {
-      sepp_info.m_SeppPrefix = info["seppPrefix"].get<std::string>();
+      sepp_info.sepp_prefix = info["seppPrefix"].get<std::string>();
     }
     // if (data.find("seppPorts") != data.end()) {
 
