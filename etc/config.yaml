@@ -104,7 +104,12 @@ sepp:
       private_key: "/openair-sepp/certs/sepp-a.key"
       cert: "/openair-sepp/certs/sepp-a.crt"
     client:
+      # CA that issued the certificate of the peer SEPPs
       cacert: "/openair-sepp/certs/ca.crt"
+      # Certificate presented to the peer SEPP (mutual TLS); the server
+      # certificate and key are used when not set
+      # private_key: "/openair-sepp/certs/sepp-a.key"
+      # cert: "/openair-sepp/certs/sepp-a.crt"
 amf:
   pid_directory: "/var/run"
   amf_name: "OAI-AMF"

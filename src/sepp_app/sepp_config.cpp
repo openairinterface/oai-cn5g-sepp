@@ -20,7 +20,8 @@ sepp_config::sepp_config(const std::string &config_path, bool log_stdout,
       m_role("role", "c-sepp"), m_security("security", "PRINS"),
       m_disable_tls("disable_tls", false),
       m_server_private_key("private_key", ""), m_server_cert("cert", ""),
-      m_client_cacert("cacert", "") {
+      m_client_cacert("cacert", ""), m_client_private_key("private_key", ""),
+      m_client_cert("cert", "") {
   m_used_config_values = {LOG_LEVEL_CONFIG_NAME, REGISTER_NF_CONFIG_NAME,
                           NF_LIST_CONFIG_NAME,   SEPP_CONFIG_NAME,
                           NF_CONFIG_HTTP_NAME,   ROAMING_CONFIG_NAME};
@@ -97,6 +98,12 @@ void sepp_config::read_from_file(const std::string &file_path) {
             if (client_node["cacert"]) {
               m_client_cacert.from_yaml(client_node["cacert"]);
             }
+            if (client_node["private_key"]) {
+              m_client_private_key.from_yaml(client_node["private_key"]);
+            }
+            if (client_node["cert"]) {
+              m_client_cert.from_yaml(client_node["cert"]);
+            }
           }
         }
 
@@ -105,6 +112,12 @@ void sepp_config::read_from_file(const std::string &file_path) {
           Logger::sepp_app().warn(
               "TLS is enabled (disable_tls: no), but server certificate "
               "or private key paths are missing in config.yaml");
+        }
+        if (m_client_cacert.get_value().empty()) {
+          Logger::sepp_app().warn(
+              "TLS is enabled (disable_tls: no), but no CA certificate is "
+              "configured (tls.client.cacert): the peer SEPP is verified "
+              "against the system trust store");
         }
       }
     }
@@ -155,6 +168,19 @@ const std::string &sepp_config::get_server_cert() const {
 //------------------------------------------------------------------------------
 const std::string &sepp_config::get_client_cacert() const {
   return m_client_cacert.get_value();
+}
+
+//------------------------------------------------------------------------------
+const std::string &sepp_config::get_client_private_key() const {
+  return m_client_private_key.get_value().empty()
+             ? m_server_private_key.get_value()
+             : m_client_private_key.get_value();
+}
+
+//------------------------------------------------------------------------------
+const std::string &sepp_config::get_client_cert() const {
+  return m_client_cert.get_value().empty() ? m_server_cert.get_value()
+                                           : m_client_cert.get_value();
 }
 
 //------------------------------------------------------------------------------
