@@ -220,10 +220,7 @@ void sepp_app::create_exchange_params() {
         Logger::sepp_app().info(
             "N32-c Parameter Exchange successfully established");
 
-        if (m_sepp_n32f_forward_inst) {
-          m_sepp_n32f_forward_inst->m_n32f_context_id =
-              m_sepp_n32c_handshake_inst->get_n32f_context_id();
-        }
+        establish_n32f_context();
       }
     } catch (const std::exception &e) {
       Logger::sepp_app().warn("Failed to parse SecParamExchRspData: %s",
@@ -241,8 +238,22 @@ bool sepp_app::handle_exchange_params(
     std::unordered_map<std::string, std::string> &resp_headers) {
   if (!m_sepp_n32c_handshake_inst)
     return false;
-  return m_sepp_n32c_handshake_inst->handle_exchange_params(req_data, resp_data,
-                                                            resp_headers);
+  if (!m_sepp_n32c_handshake_inst->handle_exchange_params(req_data, resp_data,
+                                                          resp_headers))
+    return false;
+  establish_n32f_context();
+  return true;
+}
+
+//------------------------------------------------------------------------------
+void sepp_app::establish_n32f_context() {
+  if (!m_sepp_n32c_handshake_inst || !m_sepp_n32f_forward_inst)
+    return;
+  // Keys of the N32-f context, from the N32-f key shared with the peer SEPP
+  m_sepp_n32f_forward_inst->establish_context(
+      m_sepp_n32c_handshake_inst->get_n32f_context_id(),
+      sepp_cfg->get_n32f_master_key(
+          m_sepp_n32c_handshake_inst->get_peer_sepp_fqdn()));
 }
 
 //------------------------------------------------------------------------------
@@ -262,8 +273,13 @@ bool sepp_app::handle_n32f_terminate_req(
                             e.what());
   }
 
-  return m_sepp_n32c_handshake_inst->handle_n32f_terminate_req(
+  const bool handled = m_sepp_n32c_handshake_inst->handle_n32f_terminate_req(
       req_data, resp_data, resp_headers);
+  if (m_sepp_n32f_forward_inst &&
+      m_sepp_n32c_handshake_inst->get_n32f_context_id().empty()) {
+    m_sepp_n32f_forward_inst->clear_context();
+  }
+  return handled;
 }
 
 //------------------------------------------------------------------------------
@@ -298,6 +314,8 @@ void sepp_app::send_n32f_terminate() {
       }
     }
     m_sepp_n32c_handshake_inst->handle_n32f_terminate_response(resp_body);
+    if (m_sepp_n32f_forward_inst)
+      m_sepp_n32f_forward_inst->clear_context();
   } else {
     Logger::sepp_app().warn("N32-f termination request failed with status: %ld",
                             http_response.status_code);
@@ -398,31 +416,25 @@ bool sepp_app::handle_nf_service_request_prins(
     from_json(http_resp_json, rsp_msg);
     const auto &reformatted_data = rsp_msg.getReformattedData();
 
-    const std::string &ciphertext_b64 = reformatted_data.getCiphertext();
-    const std::string &aad_b64 = reformatted_data.getAad();
-    const std::string &iv_b64 = reformatted_data.getIv();
-    const std::string &tag_b64 = reformatted_data.getTag();
-
-    std::string decrypted_body;
-    if (!ciphertext_b64.empty()) {
-      const auto &enc_key = m_sepp_n32f_forward_inst->m_enc_key;
-      if (!enc_key.empty() && !iv_b64.empty() && !tag_b64.empty()) {
-        if (!jose::decrypt_jwe_payload(ciphertext_b64, aad_b64, iv_b64, tag_b64,
-                                       enc_key, decrypted_body)) {
-          Logger::sepp_app().error("PRINS: Failed to decrypt JOSE payload");
-          return false;
-        }
-      } else {
-        decrypted_body = jose::base64url_decode(ciphertext_b64);
-      }
+    // The response is used only when it belongs to the N32-f context and
+    // its authentication tag is valid
+    std::string decrypted_body, decoded_aad;
+    if (!m_sepp_n32f_forward_inst->open_reformatted_data(
+            reformatted_data, m_sepp_n32f_forward_inst->m_response_key,
+            decoded_aad, decrypted_body)) {
+      Logger::sepp_app().error(
+          "PRINS: N32-f response failed the integrity check");
+      return false;
+    }
+    if (!decrypted_body.empty()) {
       Logger::sepp_app().debug("PRINS: Decrypted JOSE response: %s",
                                decrypted_body.c_str());
     }
 
     std::string status, response_path, response_authority;
-    if (!m_sepp_n32f_forward_inst->parse_aad(
-            jose::base64url_decode(aad_b64), status, response_path,
-            response_authority, resp_data.headers))
+    if (!m_sepp_n32f_forward_inst->parse_aad(decoded_aad, status,
+                                             response_path, response_authority,
+                                             resp_data.headers))
       return false;
     resp_data.status_code = std::stoi(status);
     if (resp_data.status_code < 100 || resp_data.status_code > 599)
@@ -489,10 +501,29 @@ bool sepp_app::handle_nf_service_request_tls(
 }
 
 //------------------------------------------------------------------------------
+bool sepp_app::is_n32c_established(
+    nlohmann::json &resp_data,
+    std::unordered_map<std::string, std::string> &resp_headers) const {
+  // N32-f is served only once the N32-c capability exchange with the peer
+  // SEPP has completed (TS 29.573 clause 5.2.2)
+  if (m_sepp_n32c_handshake_inst &&
+      !m_sepp_n32c_handshake_inst->get_peer_sepp_fqdn().empty())
+    return true;
+  Logger::sepp_app().warn(
+      "N32-f message rejected: no N32-c capability exchange with a peer SEPP");
+  resp_data = {{"status", 403},
+               {"title", "Forbidden"},
+               {"cause", "CONTEXT_NOT_FOUND"},
+               {"detail", "No N32-c capability exchange with this SEPP"}};
+  resp_headers["content-type"] = "application/problem+json";
+  return false;
+}
+
+//------------------------------------------------------------------------------
 bool sepp_app::handle_n32f_forward(
     const nlohmann::json &req_data, nlohmann::json &resp_data,
     std::unordered_map<std::string, std::string> &resp_headers) {
-  if (!m_sepp_n32f_forward_inst)
+  if (!m_sepp_n32f_forward_inst || !is_n32c_established(resp_data, resp_headers))
     return false;
   return m_sepp_n32f_forward_inst->handle_n32f_forward(req_data, resp_data,
                                                        resp_headers);
@@ -502,7 +533,7 @@ bool sepp_app::handle_n32f_forward(
 bool sepp_app::handle_n32f_process(
     const nlohmann::json &req_data, nlohmann::json &resp_data,
     std::unordered_map<std::string, std::string> &resp_headers) {
-  if (!m_sepp_n32f_forward_inst)
+  if (!m_sepp_n32f_forward_inst || !is_n32c_established(resp_data, resp_headers))
     return false;
   return m_sepp_n32f_forward_inst->handle_n32f_process_post(req_data, resp_data,
                                                             resp_headers);

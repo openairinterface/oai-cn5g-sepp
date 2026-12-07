@@ -10,6 +10,11 @@
 #include <string>
 #include <yaml-cpp/yaml.h>
 
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
 namespace oai::config::sepp {
 
 enum class sepp_role_e { C_SEPP, P_SEPP };
@@ -23,6 +28,10 @@ private:
   string_config_value m_server_private_key;
   string_config_value m_server_cert;
   string_config_value m_client_cacert;
+  string_config_value m_client_private_key;
+  string_config_value m_client_cert;
+  // PRINS: N32-f master key per roaming partner SEPP FQDN (lower case)
+  std::map<std::string, std::vector<uint8_t>> m_n32f_master_keys;
 
 public:
   string_config_value m_security;
@@ -45,7 +54,15 @@ public:
   [[nodiscard]] const std::string &get_server_private_key() const;
   [[nodiscard]] const std::string &get_server_cert() const;
   [[nodiscard]] const std::string &get_client_cacert() const;
+  // Certificate and key presented to the peer SEPP on outbound N32
+  // connections; the server ones when not configured
+  [[nodiscard]] const std::string &get_client_private_key() const;
+  [[nodiscard]] const std::string &get_client_cert() const;
   [[nodiscard]] const std::string &get_security() const;
+  // PRINS: N32-f master key shared with a peer SEPP (sepp.prins.keys); empty
+  // when none is configured for this peer
+  [[nodiscard]] std::vector<uint8_t>
+  get_n32f_master_key(const std::string &peer_sepp_fqdn) const;
   [[nodiscard]] bool is_tls_enabled() const;
   [[nodiscard]] bool is_tls_disabled() const;
 };

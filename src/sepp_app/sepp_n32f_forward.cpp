@@ -13,6 +13,7 @@
 #include "N32fReformattedRspMsg.h"
 #include "http_client.hpp"
 #include "logger.hpp"
+#include "sepp_peer_auth.hpp"
 #include "sepp_JOSE.hpp"
 #include "sepp_config.hpp"
 
@@ -155,6 +156,19 @@ bool sepp_n32f_forward::handle_n32f_process_post(
     return false;
   }
 
+  // PRINS: nothing is forwarded without an established N32-f context
+  if (!is_context_established()) {
+    Logger::sepp_app().warn(
+        "N32-f message rejected: no N32-f context established with the peer "
+        "SEPP");
+    resp_data = {{"status", 403},
+                 {"title", "Forbidden"},
+                 {"cause", "CONTEXT_NOT_FOUND"},
+                 {"detail", "No N32-f context established"}};
+    resp_headers["content-type"] = "application/problem+json";
+    return false;
+  }
+
   N32fReformattedReqMsg req_msg;
   try {
     from_json(req_data, req_msg);
@@ -164,30 +178,20 @@ bool sepp_n32f_forward::handle_n32f_process_post(
     return false;
   }
 
-  const FlatJweJson &reformatted_data = req_msg.getReformattedData();
-
-  std::string context_id;
-  const nlohmann::json &unprotected = reformatted_data.getUnprotected();
-  if (unprotected.is_object()) {
-    try {
-      N32fContextInfo ctx_info;
-      from_json(unprotected, ctx_info);
-      context_id = ctx_info.getN32fContextId();
-    } catch (...) {
-      context_id = unprotected.value("n32fContextId", "");
-    }
-  }
-  if (context_id.empty() && req_data.contains("n32fContextId")) {
-    context_id = req_data.value("n32fContextId", "");
-  }
-
-  if (context_id.empty())
-    return false;
-
-  std::string aad_b64 = reformatted_data.getAad();
-  std::string decoded_aad = jose::base64url_decode(aad_b64);
-
+  // Context, protected header and authentication tag are verified before any
+  // part of the message is used
   nf_http_request target_req;
+  std::string decoded_aad;
+  if (!open_reformatted_data(req_msg.getReformattedData(), m_request_key,
+                             decoded_aad, target_req.body)) {
+    resp_data = {{"status", 403},
+                 {"title", "Forbidden"},
+                 {"cause", "INTEGRITY_CHECK_FAILED"},
+                 {"detail", "N32-f message failed the integrity check"}};
+    resp_headers["content-type"] = "application/problem+json";
+    return false;
+  }
+
   if (!parse_aad(decoded_aad, target_req.method, target_req.path,
                  target_req.authority, target_req.headers)) {
     return false;
@@ -195,19 +199,7 @@ bool sepp_n32f_forward::handle_n32f_process_post(
 
   extract_plmn_from_path(target_req.path, target_req.mcc, target_req.mnc);
 
-  std::string ciphertext_b64 = reformatted_data.getCiphertext();
-  if (!ciphertext_b64.empty()) {
-    std::string iv_b64 = reformatted_data.getIv();
-    std::string tag_b64 = reformatted_data.getTag();
-
-    if (!m_enc_key.empty() && !iv_b64.empty() && !tag_b64.empty()) {
-      if (!jose::decrypt_jwe_payload(ciphertext_b64, aad_b64, iv_b64, tag_b64,
-                                     m_enc_key, target_req.body)) {
-        return false;
-      }
-    } else {
-      target_req.body = jose::base64url_decode(ciphertext_b64);
-    }
+  if (!target_req.body.empty()) {
     Logger::sepp_app().info("Decrypted JOSE incoming payload: %s",
                             target_req.body.c_str());
   }
@@ -225,7 +217,7 @@ bool sepp_n32f_forward::handle_n32f_process_post(
   FlatJweJson resp_reformatted;
   if (!build_reformatted_data(std::to_string(status_code), target_req.path,
                               target_req.authority, producer_response.body,
-                              context_id, resp_reformatted,
+                              m_response_key, resp_reformatted,
                               producer_response.headers)) {
     return false;
   }
@@ -252,11 +244,15 @@ bool sepp_n32f_forward::create_n32f_process_request(
   if (m_security_capability == "TLS")
     return true;
 
-  const std::string &ctx_id =
-      m_n32f_context_id.empty() ? "dummy_context_id" : m_n32f_context_id;
+  if (!is_context_established()) {
+    Logger::sepp_app().warn(
+        "N32-f message not sent: no N32-f context established with the peer "
+        "SEPP");
+    return false;
+  }
 
   FlatJweJson reformatted_data;
-  if (!build_reformatted_data(method, path, authority, body, ctx_id,
+  if (!build_reformatted_data(method, path, authority, body, m_request_key,
                               reformatted_data)) {
     return false;
   }
@@ -271,8 +267,10 @@ bool sepp_n32f_forward::create_n32f_process_request(
 bool sepp_n32f_forward::build_reformatted_data(
     const std::string &method_or_status, const std::string &path,
     const std::string &authority, const std::string &body,
-    const std::string &context_id, FlatJweJson &out_reformatted,
+    const std::vector<uint8_t> &key, FlatJweJson &out_reformatted,
     const std::unordered_map<std::string, std::string> &response_headers) {
+  if (key.empty() || m_n32f_context_id.empty())
+    return false;
 
   std::string aad_raw = method_or_status + " " + path + " HTTP/2.0\r\n";
   if (!authority.empty()) {
@@ -293,38 +291,126 @@ bool sepp_n32f_forward::build_reformatted_data(
   }
   std::string aad_b64 = jose::base64url_encode(aad_raw);
 
+  // Direct encryption with the key of the N32-f context
   nlohmann::json protected_hdr = {
-      {"alg", m_enc_key.empty() ? "dir" : "A128GCMKW"},
-      {"enc", "A128GCM"},
-      {"n32fMsgId", "1"}};
+      {"alg", "dir"}, {"enc", "A128GCM"}, {"n32fMsgId", "1"}};
+  const std::string protected_b64 =
+      jose::base64url_encode(protected_hdr.dump());
 
   N32fContextInfo ctx_info;
-  ctx_info.setN32fContextId(context_id);
+  ctx_info.setN32fContextId(m_n32f_context_id);
   nlohmann::json unprotected_json;
   to_json(unprotected_json, ctx_info);
 
-  out_reformatted.setRProtected(jose::base64url_encode(protected_hdr.dump()));
+  out_reformatted.setRProtected(protected_b64);
   out_reformatted.setAad(aad_b64);
   out_reformatted.setUnprotected(unprotected_json);
-  out_reformatted.setCiphertext("");
 
-  if (!body.empty()) {
-    if (!m_enc_key.empty()) {
-      std::string iv_b64, ciphertext_b64, tag_b64;
-      if (jose::apply_jwe_encryption(body, aad_b64, m_enc_key, iv_b64,
-                                     ciphertext_b64, tag_b64)) {
-        out_reformatted.setIv(iv_b64);
-        out_reformatted.setCiphertext(ciphertext_b64);
-        out_reformatted.setTag(tag_b64);
-      } else {
-        return false;
-      }
-    } else {
-      out_reformatted.setCiphertext(jose::base64url_encode(body));
-    }
+  // The message is always encrypted, also without a payload: the tag
+  // authenticates the protected header and the aad (method, path, headers)
+  std::string iv_b64, ciphertext_b64, tag_b64;
+  if (!jose::apply_jwe_encryption(body, protected_b64, aad_b64, key, iv_b64,
+                                  ciphertext_b64, tag_b64)) {
+    return false;
   }
+  out_reformatted.setIv(iv_b64);
+  out_reformatted.setCiphertext(ciphertext_b64);
+  out_reformatted.setTag(tag_b64);
 
   return true;
+}
+
+bool sepp_n32f_forward::open_reformatted_data(
+    const FlatJweJson &reformatted_data, const std::vector<uint8_t> &key,
+    std::string &decoded_aad, std::string &body) const {
+  if (key.empty() || m_n32f_context_id.empty())
+    return false;
+
+  // N32-f context of the message: the one negotiated on N32-c
+  std::string context_id;
+  const nlohmann::json &unprotected = reformatted_data.getUnprotected();
+  if (unprotected.is_object() && unprotected.contains("n32fContextId") &&
+      unprotected["n32fContextId"].is_string()) {
+    context_id = unprotected["n32fContextId"].get<std::string>();
+  }
+  if (context_id != m_n32f_context_id) {
+    Logger::sepp_app().warn(
+        "N32-f message rejected: unknown N32-f context ID %s",
+        context_id.c_str());
+    return false;
+  }
+
+  // Protected header: direct encryption with the negotiated cipher
+  const std::string protected_b64 = reformatted_data.getRProtected();
+  try {
+    const nlohmann::json protected_hdr =
+        nlohmann::json::parse(jose::base64url_decode(protected_b64));
+    if (protected_hdr.value("alg", "") != "dir" ||
+        protected_hdr.value("enc", "") != "A128GCM") {
+      Logger::sepp_app().warn(
+          "N32-f message rejected: unsupported JWE protected header");
+      return false;
+    }
+  } catch (const std::exception &) {
+    Logger::sepp_app().warn(
+        "N32-f message rejected: invalid JWE protected header");
+    return false;
+  }
+
+  const std::string aad_b64 = reformatted_data.getAad();
+  const std::string iv_b64 = reformatted_data.getIv();
+  const std::string tag_b64 = reformatted_data.getTag();
+  if (iv_b64.empty() || tag_b64.empty()) {
+    Logger::sepp_app().warn(
+        "N32-f message rejected: JWE without initialization vector or "
+        "authentication tag");
+    return false;
+  }
+
+  if (!jose::decrypt_jwe_payload(reformatted_data.getCiphertext(),
+                                 protected_b64, aad_b64, iv_b64, tag_b64, key,
+                                 body)) {
+    Logger::sepp_app().warn(
+        "N32-f message rejected: JWE authentication tag verification failed");
+    return false;
+  }
+
+  decoded_aad = jose::base64url_decode(aad_b64);
+  return true;
+}
+
+bool sepp_n32f_forward::establish_context(
+    const std::string &context_id, const std::vector<uint8_t> &master_key) {
+  clear_context();
+  if (context_id.empty()) {
+    return false;
+  }
+  if (master_key.empty()) {
+    Logger::sepp_app().error(
+        "N32-f context %s not established: no N32-f key for the peer SEPP "
+        "(sepp.prins.keys). N32-f messages are not served.",
+        context_id.c_str());
+    return false;
+  }
+  if (!jose::derive_n32f_key(master_key, context_id, "N32-f request",
+                             m_request_key) ||
+      !jose::derive_n32f_key(master_key, context_id, "N32-f response",
+                             m_response_key)) {
+    clear_context();
+    Logger::sepp_app().error("N32-f context %s: key derivation failed",
+                             context_id.c_str());
+    return false;
+  }
+  m_n32f_context_id = context_id;
+  Logger::sepp_app().info("N32-f context %s established (JWE A128GCM)",
+                          context_id.c_str());
+  return true;
+}
+
+void sepp_n32f_forward::clear_context() {
+  m_n32f_context_id.clear();
+  m_request_key.clear();
+  m_response_key.clear();
 }
 
 bool sepp_n32f_forward::parse_aad(
@@ -385,6 +471,20 @@ bool sepp_n32f_forward::send_http_request_to_target(
     target_endpoint.replace(0, 8, "http://");
   } else if (target_endpoint.rfind("http://", 0) != 0) {
     target_endpoint = "http://" + target_endpoint;
+  }
+
+  // An N32-f message is only delivered to an NF of the PLMN of this SEPP
+  if (!peer_auth::is_local_plmn_endpoint(target_endpoint)) {
+    Logger::sepp_app().warn(
+        "N32-f message not forwarded: target %s is not in the local PLMN "
+        "domain (%s)",
+        target_endpoint.c_str(), peer_auth::local_plmn_domain().c_str());
+    status_code = 403;
+    response_json = {{"status", 403},
+                     {"title", "Forbidden"},
+                     {"cause", "TARGET_NOT_ALLOWED"},
+                     {"detail", "Target is not in the PLMN of this SEPP"}};
+    return false;
   }
 
   Logger::sepp_app().info("Sending local HTTP request to target NF: %s%s",

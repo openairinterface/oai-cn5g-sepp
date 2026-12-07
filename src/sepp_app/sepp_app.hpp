@@ -111,6 +111,16 @@ private:
   std::vector<oai::config::plmn_config> m_roaming_partners;
 
   void send_n32f_terminate();
+
+  // Give the N32-f context negotiated on N32-c, with the key of the peer
+  // SEPP, to the N32-f forwarding
+  void establish_n32f_context();
+
+  // Whether the N32-c capability exchange with the peer SEPP has completed;
+  // fills a problem details response otherwise
+  bool is_n32c_established(
+      nlohmann::json &resp_data,
+      std::unordered_map<std::string, std::string> &resp_headers) const;
 };
 
 } // namespace oai::sepp::app

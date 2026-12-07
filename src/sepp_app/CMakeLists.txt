@@ -25,4 +25,5 @@ add_library (SEPP STATIC
   sepp_n32c_handshake.cpp
   sepp_n32f_forward.cpp
   sepp_JOSE.cpp
+  sepp_peer_auth.cpp
   )

@@ -17,6 +17,7 @@
 #include "logger.hpp"
 #include "sbi_helper.hpp"
 #include "sepp_app.hpp"
+#include "sepp_peer_auth.hpp"
 
 using namespace nghttp2::asio_http2;
 using namespace nghttp2::asio_http2::server;
@@ -85,11 +86,49 @@ void sepp_http2_nbi_server::start() {
       tls_ctx.use_private_key_file(sepp_cfg->get_server_private_key(),
                                    boost::asio::ssl::context::pem);
 
-      if (!sepp_cfg->get_client_cacert().empty()) {
-        tls_ctx.load_verify_file(sepp_cfg->get_client_cacert());
+      // N32 requires mutual authentication between the SEPPs (TS 33.501
+      // clause 13.1.2): without a CA the peer SEPP cannot be authenticated
+      if (sepp_cfg->get_client_cacert().empty()) {
+        Logger::sepp_nbi().error(
+            "NBI TLS server not started: no CA certificate configured "
+            "(tls.client.cacert) to authenticate the peer SEPP");
+        running_server = false;
+        return;
       }
+      tls_ctx.load_verify_file(sepp_cfg->get_client_cacert());
 
       configure_tls_context_easy(ec, tls_ctx);
+
+      // The peer SEPP shall present a certificate issued by the trusted CA
+      // for the SEPP of a configured roaming partner
+      tls_ctx.set_verify_mode(boost::asio::ssl::verify_peer |
+                              boost::asio::ssl::verify_fail_if_no_peer_cert);
+      tls_ctx.set_verify_callback(
+          [](bool preverified, boost::asio::ssl::verify_context &ctx) {
+            X509_STORE_CTX *store_ctx = ctx.native_handle();
+            if (!preverified) {
+              Logger::sepp_nbi().warn(
+                  "NBI TLS: client certificate rejected: %s",
+                  X509_verify_cert_error_string(
+                      X509_STORE_CTX_get_error(store_ctx)));
+              return false;
+            }
+            // Intermediate and root certificates: chain validation only
+            if (X509_STORE_CTX_get_error_depth(store_ctx) != 0)
+              return true;
+            std::string peer_fqdn;
+            if (!oai::sepp::app::peer_auth::is_roaming_partner_certificate(
+                    X509_STORE_CTX_get_current_cert(store_ctx), peer_fqdn)) {
+              Logger::sepp_nbi().warn(
+                  "NBI TLS: client certificate rejected: not issued for the "
+                  "SEPP of a configured roaming partner");
+              return false;
+            }
+            Logger::sepp_nbi().debug(
+                "NBI TLS: client certificate accepted for %s",
+                peer_fqdn.c_str());
+            return true;
+          });
 
       if (server.listen_and_serve(ec, tls_ctx, m_address,
                                   std::to_string(m_port))) {

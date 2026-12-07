@@ -14,6 +14,7 @@
 #include "SecParamExchReqData.h"
 #include "SecParamExchRspData.h"
 #include "logger.hpp"
+#include "sepp_peer_auth.hpp"
 #include "sepp_config.hpp"
 
 using namespace oai::sepp::app;
@@ -76,6 +77,21 @@ bool sepp_n32c_handshake::handle_exchange_capability_request(
 
   // 3GPP TS 29.573: Indicate support for target api root
   resp_headers[SBI_TARGET_API_ROOT_HEADER] = HEADER_VALUE_YES;
+
+  // Only the SEPPs of the configured roaming partners may open an N32
+  // connection
+  if (!peer_auth::is_roaming_partner_sepp(req_obj.getSender())) {
+    Logger::sepp_app().warn(
+        "N32-c capability exchange rejected: sender %s is not the SEPP of a "
+        "configured roaming partner",
+        req_obj.getSender().c_str());
+    resp_data = {{"status", 403},
+                 {"title", "Forbidden"},
+                 {"cause", "REQUESTED_PURPOSE_NOT_ALLOWED"},
+                 {"detail", "Sender is not a configured roaming partner"}};
+    resp_headers["content-type"] = "application/problem+json";
+    return false;
+  }
 
   m_peer_sepp_fqdn = req_obj.getSender();
   Logger::sepp_app().info(
