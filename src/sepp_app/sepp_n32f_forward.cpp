@@ -13,6 +13,7 @@
 #include "N32fReformattedRspMsg.h"
 #include "http_client.hpp"
 #include "logger.hpp"
+#include "sepp_peer_auth.hpp"
 #include "sepp_JOSE.hpp"
 #include "sepp_config.hpp"
 
@@ -385,6 +386,20 @@ bool sepp_n32f_forward::send_http_request_to_target(
     target_endpoint.replace(0, 8, "http://");
   } else if (target_endpoint.rfind("http://", 0) != 0) {
     target_endpoint = "http://" + target_endpoint;
+  }
+
+  // An N32-f message is only delivered to an NF of the PLMN of this SEPP
+  if (!peer_auth::is_local_plmn_endpoint(target_endpoint)) {
+    Logger::sepp_app().warn(
+        "N32-f message not forwarded: target %s is not in the local PLMN "
+        "domain (%s)",
+        target_endpoint.c_str(), peer_auth::local_plmn_domain().c_str());
+    status_code = 403;
+    response_json = {{"status", 403},
+                     {"title", "Forbidden"},
+                     {"cause", "TARGET_NOT_ALLOWED"},
+                     {"detail", "Target is not in the PLMN of this SEPP"}};
+    return false;
   }
 
   Logger::sepp_app().info("Sending local HTTP request to target NF: %s%s",

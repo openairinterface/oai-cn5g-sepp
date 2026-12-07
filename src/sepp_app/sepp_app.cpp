@@ -489,10 +489,29 @@ bool sepp_app::handle_nf_service_request_tls(
 }
 
 //------------------------------------------------------------------------------
+bool sepp_app::is_n32c_established(
+    nlohmann::json &resp_data,
+    std::unordered_map<std::string, std::string> &resp_headers) const {
+  // N32-f is served only once the N32-c capability exchange with the peer
+  // SEPP has completed (TS 29.573 clause 5.2.2)
+  if (m_sepp_n32c_handshake_inst &&
+      !m_sepp_n32c_handshake_inst->get_peer_sepp_fqdn().empty())
+    return true;
+  Logger::sepp_app().warn(
+      "N32-f message rejected: no N32-c capability exchange with a peer SEPP");
+  resp_data = {{"status", 403},
+               {"title", "Forbidden"},
+               {"cause", "CONTEXT_NOT_FOUND"},
+               {"detail", "No N32-c capability exchange with this SEPP"}};
+  resp_headers["content-type"] = "application/problem+json";
+  return false;
+}
+
+//------------------------------------------------------------------------------
 bool sepp_app::handle_n32f_forward(
     const nlohmann::json &req_data, nlohmann::json &resp_data,
     std::unordered_map<std::string, std::string> &resp_headers) {
-  if (!m_sepp_n32f_forward_inst)
+  if (!m_sepp_n32f_forward_inst || !is_n32c_established(resp_data, resp_headers))
     return false;
   return m_sepp_n32f_forward_inst->handle_n32f_forward(req_data, resp_data,
                                                        resp_headers);
@@ -502,7 +521,7 @@ bool sepp_app::handle_n32f_forward(
 bool sepp_app::handle_n32f_process(
     const nlohmann::json &req_data, nlohmann::json &resp_data,
     std::unordered_map<std::string, std::string> &resp_headers) {
-  if (!m_sepp_n32f_forward_inst)
+  if (!m_sepp_n32f_forward_inst || !is_n32c_established(resp_data, resp_headers))
     return false;
   return m_sepp_n32f_forward_inst->handle_n32f_process_post(req_data, resp_data,
                                                             resp_headers);
