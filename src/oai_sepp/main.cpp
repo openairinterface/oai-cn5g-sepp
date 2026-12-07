@@ -132,6 +132,17 @@ int main(int argc, char **argv) {
       Logger::sepp_client(), oai::common::sbi::kNfDefaultHttpRequestTimeout,
       sepp_cfg->local().get_nbi().get_if_name(), sepp_cfg->get_http_version());
 
+  // N32 over TLS (TS 33.501 clause 13.1.2): the peer SEPP shall present a
+  // certificate issued by the trusted CA for the name it is reached with, and
+  // this SEPP authenticates itself with its own certificate (mutual TLS)
+  if (sepp_cfg->is_tls_enabled()) {
+    oai::http::tls_options nbi_tls = {};
+    nbi_tls.ca_file = sepp_cfg->get_client_cacert();
+    nbi_tls.cert_file = sepp_cfg->get_client_cert();
+    nbi_tls.key_file = sepp_cfg->get_client_private_key();
+    http_client_inst_nbi->set_tls_options(nbi_tls);
+  }
+
   // Event subsystem
   sepp_event ev;
 
