@@ -9,6 +9,7 @@
 #include <openssl/buffer.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/kdf.h>
 #include <openssl/rand.h>
 
 namespace oai::sepp::app {
@@ -83,9 +84,45 @@ std::string jose::base64url_decode(const std::string &input) {
 }
 
 //------------------------------------------------------------------------------
+// Derive an N32-f message key (HKDF-SHA256)
+//------------------------------------------------------------------------------
+bool jose::derive_n32f_key(const std::vector<uint8_t> &master_key,
+                           const std::string &context_id,
+                           const std::string &label,
+                           std::vector<uint8_t> &out_key) {
+  if (master_key.empty() || context_id.empty())
+    return false;
+
+  EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
+  if (!pctx)
+    return false;
+
+  out_key.assign(16, 0);
+  size_t out_len = out_key.size();
+  bool ok =
+      EVP_PKEY_derive_init(pctx) == 1 &&
+      EVP_PKEY_CTX_set_hkdf_md(pctx, EVP_sha256()) == 1 &&
+      EVP_PKEY_CTX_set1_hkdf_salt(
+          pctx, reinterpret_cast<const unsigned char *>(context_id.data()),
+          static_cast<int>(context_id.size())) == 1 &&
+      EVP_PKEY_CTX_set1_hkdf_key(pctx, master_key.data(),
+                                 static_cast<int>(master_key.size())) == 1 &&
+      EVP_PKEY_CTX_add1_hkdf_info(
+          pctx, reinterpret_cast<const unsigned char *>(label.data()),
+          static_cast<int>(label.size())) == 1 &&
+      EVP_PKEY_derive(pctx, out_key.data(), &out_len) == 1 &&
+      out_len == out_key.size();
+  EVP_PKEY_CTX_free(pctx);
+  if (!ok)
+    out_key.clear();
+  return ok;
+}
+
+//------------------------------------------------------------------------------
 // Apply AES-128-GCM JWE Encryption
 //------------------------------------------------------------------------------
 bool jose::apply_jwe_encryption(const std::string &plaintext,
+                                const std::string &protected_b64,
                                 const std::string &aad_b64,
                                 const std::vector<uint8_t> &key,
                                 std::string &out_iv_b64,
@@ -116,10 +153,15 @@ bool jose::apply_jwe_encryption(const std::string &plaintext,
     return false;
   }
 
+  // RFC 7516 clause 5.1: AAD is BASE64URL(protected) || '.' || BASE64URL(aad)
+  const std::string jwe_aad = protected_b64 + "." + aad_b64;
   int len = 0;
-  EVP_EncryptUpdate(ctx, nullptr, &len,
-                    reinterpret_cast<const unsigned char *>(aad_b64.data()),
-                    aad_b64.size());
+  if (EVP_EncryptUpdate(ctx, nullptr, &len,
+                        reinterpret_cast<const unsigned char *>(jwe_aad.data()),
+                        static_cast<int>(jwe_aad.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return false;
+  }
 
   std::vector<unsigned char> ciphertext(plaintext.size() + 16);
   if (EVP_EncryptUpdate(
@@ -155,6 +197,7 @@ bool jose::apply_jwe_encryption(const std::string &plaintext,
 // Decrypt AES-128-GCM JWE Ciphertext
 //------------------------------------------------------------------------------
 bool jose::decrypt_jwe_payload(const std::string &ciphertext_b64,
+                               const std::string &protected_b64,
                                const std::string &aad_b64,
                                const std::string &iv_b64,
                                const std::string &tag_b64,
@@ -184,12 +227,16 @@ bool jose::decrypt_jwe_payload(const std::string &ciphertext_b64,
     return false;
   }
 
+  const std::string jwe_aad = protected_b64 + "." + aad_b64;
   int len = 0;
-  EVP_DecryptUpdate(ctx, nullptr, &len,
-                    reinterpret_cast<const unsigned char *>(aad_b64.data()),
-                    aad_b64.size());
+  if (EVP_DecryptUpdate(ctx, nullptr, &len,
+                        reinterpret_cast<const unsigned char *>(jwe_aad.data()),
+                        static_cast<int>(jwe_aad.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return false;
+  }
 
-  std::vector<unsigned char> plaintext(ciphertext_raw.size());
+  std::vector<unsigned char> plaintext(ciphertext_raw.size() + 1);
   if (EVP_DecryptUpdate(
           ctx, plaintext.data(), &len,
           reinterpret_cast<const unsigned char *>(ciphertext_raw.data()),

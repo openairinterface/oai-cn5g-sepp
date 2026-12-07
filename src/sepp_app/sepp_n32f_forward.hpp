@@ -46,8 +46,20 @@ public:
   sepp_n32f_forward() = default;
   ~sepp_n32f_forward() = default;
 
-  void set_enc_key(std::vector<uint8_t> key) { m_enc_key = std::move(key); }
-  void set_sign_key(std::vector<uint8_t> key) { m_sign_key = std::move(key); }
+  /*
+   * Establish the N32-f context negotiated on N32-c: the keys protecting the
+   * N32-f messages are derived from the master key of the peer SEPP
+   * @param [const std::string &] context_id: N32-f context ID
+   * @param [const std::vector<uint8_t> &] master_key: N32-f master key
+   * @return false when no key could be derived; N32-f is then not served
+   */
+  bool establish_context(const std::string &context_id,
+                         const std::vector<uint8_t> &master_key);
+  void clear_context();
+  [[nodiscard]] bool is_context_established() const {
+    return !m_n32f_context_id.empty() && !m_request_key.empty() &&
+           !m_response_key.empty();
+  }
 
   void set_selected_sec_capability(std::string sec_cap) {
     m_security_capability = std::move(sec_cap);
@@ -91,14 +103,23 @@ private:
       nlohmann::json &response_json, long &status_code,
       nf_http_response *raw_response = nullptr);
 
+  // Build the JWE of an N32-f message, protected with `key`
   bool build_reformatted_data(const std::string &method_or_status,
                               const std::string &path,
                               const std::string &authority,
                               const std::string &body,
-                              const std::string &context_id,
+                              const std::vector<uint8_t> &key,
                               oai::_3gpp::model::FlatJweJson &out_reformatted,
                               const std::unordered_map<std::string, std::string>
                                   &response_headers = {});
+
+  // Verify the JWE of a received N32-f message against the established
+  // context and `key`, and return its decoded aad and its payload. Nothing of
+  // the message may be used when this fails.
+  bool open_reformatted_data(
+      const oai::_3gpp::model::FlatJweJson &reformatted_data,
+      const std::vector<uint8_t> &key, std::string &decoded_aad,
+      std::string &body) const;
 
   bool parse_aad(const std::string &decoded_aad, std::string &method,
                  std::string &path, std::string &authority,
@@ -109,8 +130,9 @@ private:
   std::string m_local_nrf_uri{"http://127.0.0.1:8080"};
   std::string m_security_capability{"PRINS"};
 
-  std::vector<uint8_t> m_enc_key;  // AES-128 GCM key
-  std::vector<uint8_t> m_sign_key; // HMAC-SHA256 key
+  // AES-128-GCM keys of the established context, one per message direction
+  std::vector<uint8_t> m_request_key;
+  std::vector<uint8_t> m_response_key;
 
   nf_forward_callback m_nf_forward_cb{nullptr};
 };

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
  */
 
+#include <algorithm>
 #include "sepp_config.hpp"
 
 #include "if.hpp"
@@ -76,6 +77,47 @@ void sepp_config::read_from_file(const std::string &file_path) {
       // Parse disable_tls (yes / no)
       if (sepp_node["disable_tls"]) {
         m_disable_tls.from_yaml(sepp_node["disable_tls"]);
+      }
+
+      // PRINS: N32-f master key shared with each roaming partner
+      if (sepp_node["prins"] && sepp_node["prins"]["keys"] &&
+          sepp_node["prins"]["keys"].IsSequence()) {
+        for (const auto &key_node : sepp_node["prins"]["keys"]) {
+          if (!key_node["mcc"] || !key_node["mnc"] || !key_node["key"]) {
+            throw std::invalid_argument(
+                "sepp.prins.keys: mcc, mnc and key are required");
+          }
+          const std::string mcc = key_node["mcc"].as<std::string>();
+          const std::string mnc = key_node["mnc"].as<std::string>();
+          const std::string hex = key_node["key"].as<std::string>();
+          // At least 128 bits, as hexadecimal digits
+          if (hex.size() < 32 || hex.size() % 2 != 0 ||
+              hex.find_first_not_of("0123456789abcdefABCDEF") !=
+                  std::string::npos) {
+            throw std::invalid_argument(
+                "sepp.prins.keys: the key of PLMN " + mcc + "/" + mnc +
+                " shall be at least 32 hexadecimal digits");
+          }
+          std::vector<uint8_t> key;
+          for (size_t i = 0; i < hex.size(); i += 2) {
+            key.push_back(
+                static_cast<uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+          }
+          // SEPP FQDN of the partner, with the MNC as configured and with 3
+          // digits (TS 23.003)
+          m_n32f_master_keys["sepp.5gc.mnc" + mnc + ".mcc" + mcc +
+                             ".3gppnetwork.org"] = key;
+          if (mnc.size() < 3) {
+            m_n32f_master_keys["sepp.5gc.mnc" +
+                               std::string(3 - mnc.size(), '0') + mnc + ".mcc" +
+                               mcc + ".3gppnetwork.org"] = key;
+          }
+        }
+      }
+      if (m_security.get_value() == "PRINS" && m_n32f_master_keys.empty()) {
+        Logger::sepp_app().warn(
+            "PRINS is selected but no N32-f key is configured "
+            "(sepp.prins.keys): N32-f messages will be rejected");
       }
 
       // Parse TLS certificates if TLS is not disabled
@@ -168,6 +210,16 @@ const std::string &sepp_config::get_server_cert() const {
 //------------------------------------------------------------------------------
 const std::string &sepp_config::get_client_cacert() const {
   return m_client_cacert.get_value();
+}
+
+//------------------------------------------------------------------------------
+std::vector<uint8_t>
+sepp_config::get_n32f_master_key(const std::string &peer_sepp_fqdn) const {
+  std::string fqdn = peer_sepp_fqdn;
+  std::transform(fqdn.begin(), fqdn.end(), fqdn.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  const auto it = m_n32f_master_keys.find(fqdn);
+  return it == m_n32f_master_keys.end() ? std::vector<uint8_t>{} : it->second;
 }
 
 //------------------------------------------------------------------------------

@@ -99,6 +99,15 @@ sepp:
   role: c-sepp
   security: PRINS # TLS or PRINS
   disable_tls: no # For debug purposes only.
+  # PRINS: key shared with the SEPP of each roaming partner, from which the
+  # keys protecting the N32-f messages are derived (hexadecimal, 256 bits
+  # recommended, e.g. from "openssl rand -hex 32"). Both SEPPs shall have the
+  # same key. Without a key for the peer, N32-f messages are rejected.
+  # prins:
+  #   keys:
+  #     - mcc: "208"
+  #       mnc: "93"
+  #       key: "<64 hexadecimal digits>"
   tls:
     server:
       private_key: "/openair-sepp/certs/sepp-a.key"

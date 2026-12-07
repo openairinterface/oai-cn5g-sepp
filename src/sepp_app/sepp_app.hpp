@@ -112,6 +112,10 @@ private:
 
   void send_n32f_terminate();
 
+  // Give the N32-f context negotiated on N32-c, with the key of the peer
+  // SEPP, to the N32-f forwarding
+  void establish_n32f_context();
+
   // Whether the N32-c capability exchange with the peer SEPP has completed;
   // fills a problem details response otherwise
   bool is_n32c_established(
